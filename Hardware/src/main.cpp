@@ -1,46 +1,23 @@
 /*
-  LoRa Trekker Emergency Node  (ESP32 DevKit V1)
-  - LoRa text messages with ACK + retry (1.5 s wait, 4 total attempts)
-  - Manual SOS (1 press), SOS read-confirm (3 presses), 2 presses = nothing
-  - MPU6050 fall detection: hard impact + 120 s without movement -> auto SOS
-  - NEO-6M GPS, with fallback to the phone's GPS (via Bluetooth)
-  - Bluetooth Classic (SPP) link to the phone app: device name "NODE A" / "NODE B"
-  - 16x2 I2C LCD with automatic address detection
-  NO message queue and NO 10-second retry scheduler.
-
-  LoRa packet formats:
-    D|sender|dest|id|payload   data / SOS
-    A|sender|dest|id           acknowledgement
-    R|sender|dest|sosID        SOS read confirmation
-  SOS payload: SOS,reason,lat,lon,source   (source = GPS or PHONE)
-            or SOS,reason,GPS_NO_FIX
-
-  Phone -> node (Bluetooth, one command per line):
-    MSG,text          send text to the other node
-    SOS               send manual SOS
-    READ              confirm the received SOS was read
-    GPS,lat,lon       phone location (app should send every ~5 s)
-    PING              node answers PONG
-    (any other text is sent as a message)
-
-  Node -> phone (Bluetooth, one event per line):
-    HELLO,NODE A                         on connect
-    STATUS,A,src,lat,lon,fall,sos        every 5 s (src = GPS / PHONE / NONE)
-    NEED_GPS                             node asks the phone for its location
-    MSG_IN,from,text                     message received
-    SOS_IN,from,reason,lat,lon,src       SOS received (lat/lon = NA if none)
-    SOS_READ,from                        the other node read our SOS
-    MSG_SENT,OK|FAIL
-    SOS_SENDING,reason,lat,lon,src
-    SOS_SENT,OK|FAIL
-    READ_SENT,OK|FAIL
-    FALL,START,120 | FALL,CANCEL | FALL,SOS
-    PONG | ERR,BUSY
-*/
+ * Off-grid LoRa Emergency & Trekker SOS node  (NODE A / NODE B, one codebase)
+ *
+ * Hardware : ESP32 DevKit (esp32dev), SX1278 433 MHz, NEO-6M GPS, MPU6050,
+ *            16x2 I2C LCD, push button, active piezo buzzer
+ * Build    : PlatformIO, -DNODE_ID=\"A\" or -DNODE_ID=\"B\"
+ *
+ * Serial monitor (115200) testing without the Android app:
+ *   plain text      -> LoRa text message          /sos   -> MANUAL SOS
+ *   /fall           -> simulate fall countdown    /read  -> confirm incoming SOS
+ *   /cancel         -> cancel fall countdown      PING   -> PONG
+ *   /status /help   -> diagnostics
+ * (MSG,<text>  SOS  READ  GPS,<lat>,<lon>  also work on the serial monitor)
+ */
 
 #include <Arduino.h>
 #include <SPI.h>
 #include <Wire.h>
+#include <math.h>
+#include <esp_system.h>
 #include <LoRa.h>
 #include <LiquidCrystal_I2C.h>
 #include <Adafruit_MPU6050.h>
@@ -49,916 +26,923 @@
 #include "BluetoothSerial.h"
 
 #if !defined(CONFIG_BT_ENABLED) || !defined(CONFIG_BLUEDROID_ENABLED)
-#error Bluetooth is not enabled. Select board "ESP32 Dev Module".
+#error Classic Bluetooth (SPP) is not enabled for this board / framework build
 #endif
 
-// ====================== NODE IDENTITY ======================
 #ifndef NODE_ID
-#define NODE_ID "A"            // <-- overridden by platformio.ini (-DNODE_ID)
+#define NODE_ID "A"
 #endif
-const String MY_ID   = NODE_ID;
-const String PEER_ID = (MY_ID == "A") ? "B" : "A";
 
-// ====================== PINS ======================
-#define LORA_SCK   18
-#define LORA_MISO  19
-#define LORA_MOSI  23
-#define LORA_CS     5
-#define LORA_RST   14
-#define LORA_DIO0  26
-#define I2C_SDA    21
-#define I2C_SCL    22
-#define GPS_RX_PIN 16          // ESP32 RX2  <- GPS TX
-#define GPS_TX_PIN 17          // ESP32 TX2  -> GPS RX
-#define BUTTON_PIN 32          // button to GND, INPUT_PULLUP
-#define BUZZER_PIN 25          // active buzzer
-#define LED_PIN    27          // LED + 220-330 ohm resistor
+// ============================================================================
+//  Pinout
+// ============================================================================
+static const int LORA_SCK   = 18;
+static const int LORA_MISO  = 19;
+static const int LORA_MOSI  = 23;
+static const int LORA_CS    = 5;
+static const int LORA_RST   = 14;
+static const int LORA_DIO0  = 26;
 
-// ====================== LORA SETTINGS ======================
-#define LORA_FREQ      433E6
-#define LORA_SYNC      0x12
-#define LORA_SF        7
-#define LORA_BW        125E3
-#define LORA_CR        5       // coding rate 4/5
-#define LORA_TX_POWER  17      // dBm - check local regulations
+static const int I2C_SDA    = 21;
+static const int I2C_SCL    = 22;
 
-// ====================== RETRY SETTINGS ======================
-#define ACK_WAIT_MS    1500UL
-#define MAX_ATTEMPTS   4
-#define MAX_TEXT_LEN   100
+static const int GPS_RX_PIN = 16;   // ESP32 RX2 <- GPS TX
+static const int GPS_TX_PIN = 17;   // ESP32 TX2 -> GPS RX
 
-// ====================== BUTTON SETTINGS ======================
-#define DEBOUNCE_MS        30UL
-#define MULTI_PRESS_GAP_MS 600UL
+static const int BUTTON_PIN = 32;   // INPUT_PULLUP, wired to GND
+static const int BUZZER_PIN = 25;   // active piezo buzzer
 
-// ====================== FALL DETECTION (EXPERIMENTAL) ======================
-#define FALL_IMPACT_G        2.8f      // sudden hard impact threshold (g)
-#define FALL_COUNTDOWN_MS    120000UL  // no movement for this long -> SOS (use 15000UL while testing)
-#define FALL_GRACE_MS        3000UL    // ignore the shaking right after the impact itself
-#define MOVE_ACCEL_DELTA_G   0.30f     // |magnitude - 1 g| above this = movement
-#define MOVE_GYRO_RAD_S      1.0f      // rotation above this = movement
-#define MOVE_HITS_NEEDED     5         // movement samples needed to cancel
-#define FALL_COOLDOWN_MS     10000UL
-#define IMU_INTERVAL_MS      20UL
+// ============================================================================
+//  Configuration
+// ============================================================================
+// LoRa
+static const long     LORA_FREQ_HZ        = 433000000L;
+static const uint8_t  LORA_SYNC_WORD      = 0x12;
+static const int      LORA_SF             = 7;
+static const long     LORA_BW_HZ          = 125000L;
+static const int      LORA_CR_DENOM       = 5;      // 4/5
+static const int      LORA_TX_POWER_DBM   = 17;
 
-// ====================== GPS SETTINGS ======================
-#define GPS_MAX_AGE_MS        10000UL  // NEO-6M fix older than this = not recent
-#define PHONE_GPS_MAX_AGE_MS  60000UL  // phone location older than this = not recent
-#define PHONE_GPS_WAIT_MS     2000UL   // how long an SOS waits for a fresh phone location
+// Reliable send
+static const uint32_t ACK_TIMEOUT_MS      = 1500;
+static const int      MAX_ATTEMPTS        = 4;
+static const size_t   MAX_TEXT_LEN        = 100;
 
-// ====================== OBJECTS ======================
-LiquidCrystal_I2C *lcd = nullptr;      // created in setup after the address is found
-Adafruit_MPU6050 mpu;
-TinyGPSPlus gps;
-HardwareSerial gpsSerial(2);
-BluetoothSerial SerialBT;
+// Bluetooth / status
+static const uint32_t STATUS_PERIOD_MS    = 5000;
+static const uint32_t NEED_GPS_WAIT_MS    = 2000;
+static const uint32_t IDLE_FLUSH_MS       = 400;
+static const size_t   RX_LINE_MAX         = 200;
 
-// ====================== STATE ======================
-struct Packet {
-  char type;
-  String from;
-  String to;
-  unsigned long id;
-  String payload;
+// GPS priority
+static const uint32_t GPS_LOCAL_MAX_AGE_MS = 10000;
+static const uint32_t PHONE_GPS_MAX_AGE_MS = 60000;
+
+// Button
+static const uint32_t BTN_DEBOUNCE_MS     = 30;
+static const uint32_t BTN_MULTI_WINDOW_MS = 600;
+
+// Fall detection
+static const float    FALL_IMPACT_G       = 2.8f;
+static const uint32_t FALL_COUNTDOWN_MS   = 120000UL;
+static const uint32_t FALL_GRACE_MS       = 3000;
+static const int      FALL_MOVE_SAMPLES   = 5;
+static const float    FALL_MOVE_ACCEL_DEV = 0.30f;  // |g - 1.0|
+static const float    FALL_MOVE_GYRO_RADS = 1.0f;   // rad/s
+static const uint32_t IMU_PERIOD_MS       = 25;
+
+// Housekeeping
+static const uint32_t I2C_RECOVERY_MS     = 30000;
+static const uint32_t LORA_RETRY_MS       = 10000;
+static const uint32_t SOS_BUZZ_MAX_MS     = 120000;
+static const uint32_t LCD_REFRESH_MS      = 250;
+
+// ============================================================================
+//  Types
+// ============================================================================
+struct Loc {
+  bool        valid;
+  double      lat;
+  double      lon;
+  const char *src;   // "GPS", "PHONE" or "NONE"
 };
 
-bool mpuReady = false;
-uint8_t lcdAddr = 0x27;
+struct LineReader {
+  char     buf[RX_LINE_MAX + 1];
+  size_t   len;
+  uint32_t lastByteMs;
+};
 
-unsigned long nextMsgId = 1;
-unsigned long lastAckId = 0;
-unsigned long lastRxId = 0;
-unsigned long lastSentSosId = 0;
+struct BusyGuard {
+  static int depth;
+  BusyGuard()  { depth++; }
+  ~BusyGuard() { depth--; }
+};
+int BusyGuard::depth = 0;
 
-// incoming SOS alert (receiver side)
-bool   sosAlertActive = false;
-unsigned long sosId = 0;
-String sosFrom = "";
-String sosReason = "";
-String sosLat = "";
-String sosLon = "";
-String sosSrc = "";
-bool   sosHasGps = false;
+// ============================================================================
+//  Globals
+// ============================================================================
+static String gMyId;       // "A" or "B"
+static String gPeerId;     // "B" or "A"
+static String gBtName;     // "NODE A" / "NODE B"
 
-// phone GPS
-bool   phoneGpsValid = false;
-double phoneLat = 0, phoneLon = 0;
-unsigned long phoneGpsTime = 0;
+static HardwareSerial     GPSSerial(2);
+static TinyGPSPlus        gps;
+static BluetoothSerial    SerialBT;
+static Adafruit_MPU6050   mpu;
+static LiquidCrystal_I2C *lcd = nullptr;
+static uint8_t            lcdAddr = 0x27;
+static String             lcdCache[2];
 
-// Bluetooth
-String btBuf = "";
-String pendingCmd = "";            // one command waiting to run from loop()
-bool btWasConnected = false;
-unsigned long lastStatus = 0;
-unsigned long lastBtByteTime = 0;
-#define BT_IDLE_FLUSH_MS 400UL   // treat text as a full line after this much silence
+static bool loraReady = false;
+static bool mpuReady  = false;
 
-// fall detection
-bool fallActive = false;
-unsigned long fallStart = 0;
-unsigned long fallCooldownUntil = 0;
-unsigned long lastImuRead = 0;
-int moveHits = 0;
-unsigned long lastMoveHitTime = 0;
+// Bluetooth connection (set from BT callback task)
+static volatile bool     btConnected = false;
+static volatile bool     helloPending = false;
+static volatile uint32_t helloDueMs = 0;
 
-// button
-bool lastReading = HIGH;
-bool stableState = HIGH;
-unsigned long lastDebounceTime = 0;
-unsigned long lastReleaseTime = 0;
-int pressCount = 0;
+// Phone fallback GPS
+static bool     phoneValid = false;
+static double   phoneLat = 0, phoneLon = 0;
+static uint32_t phoneMs = 0;
 
-// buzzer / LED
-unsigned long beepUntil = 0;
+// Packet bookkeeping
+static uint16_t idCounter = 0;
+static uint16_t waitingAckId = 0;
+static volatile bool ackReceived = false;
+static const int SEEN_SIZE = 24;
+static uint32_t seenKeys[SEEN_SIZE];
+static int      seenIdx = 0;
 
-// LCD
-String shown1 = "", shown2 = "";
-String temp1 = "", temp2 = "";
-unsigned long tempUntil = 0;
-unsigned long lastDisplayUpdate = 0;
-unsigned long lastLcdRefresh = 0;
-unsigned long lastLcdReinit = 0;
+// Incoming SOS alert
+static bool     sosAlertActive = false;
+static bool     sosBuzzerMuted = false;
+static uint32_t sosAlertStartMs = 0;
+static String   activeSosFrom, activeSosReason, activeSosLat = "NA", activeSosLon = "NA", activeSosSrc = "NONE";
+static uint16_t activeSosId = 0;
 
-// serial input
-String serialBuf = "";
-unsigned long lastGpsDebug = 0;
+// Fall
+static bool     fallActive = false;
+static uint32_t fallStartMs = 0;
+static int      fallMoveCount = 0;
+static uint32_t lastImuMs = 0;
 
-// Forward declarations for C++ compilation
-void pollLoRa();
-void updateIndicators();
+// Button
+static bool     btnStable = HIGH, btnRaw = HIGH;
+static uint32_t btnChangeMs = 0, btnLastPressMs = 0;
+static int      btnPressCount = 0;
 
-// ====================== LCD ======================
-// Looks for the LCD backpack (PCF8574 = 0x20-0x27, PCF8574A = 0x38-0x3F) and
-// prints every I2C device found (the MPU6050 should show up at 0x68).
-uint8_t i2cScan() {
-  uint8_t lcdFound = 0;
-  Serial.println("[I2C] scanning...");
-  for (uint8_t a = 1; a < 127; a++) {
-    Wire.beginTransmission(a);
-    if (Wire.endTransmission() == 0) {
-      Serial.println("[I2C] device found at 0x" + String(a, HEX));
-      if (lcdFound == 0 && ((a >= 0x20 && a <= 0x27) || (a >= 0x38 && a <= 0x3F))) {
-        lcdFound = a;
-      }
-    }
-  }
-  return lcdFound;
+// Buzzer
+static bool     beepActive = false;
+static uint32_t beepUntilMs = 0;
+
+// LCD banner
+static bool     bannerActive = false;
+static uint32_t bannerUntilMs = 0;
+static String   bannerL0, bannerL1;
+
+// Timers
+static uint32_t lastStatusMs = 0, lastI2cRecoveryMs = 0, lastLoraRetryMs = 0, lastLcdMs = 0;
+
+// Input
+static LineReader btReader, serReader;
+
+// ============================================================================
+//  Forward declarations
+// ============================================================================
+static Loc    currentLoc();
+static void   pump();
+static void   emit(const String &line, bool echoSerial);
+static void   showBanner(const String &l0, const String &l1, uint32_t ms);
+static void   beep(uint32_t ms);
+static bool   sendReliable(char type, const String &dest, uint16_t id, const String &payload);
+static void   sendSos(const String &reason);
+static void   sendRead(bool fromPhone = false);
+static void   sendTextMessage(const String &raw);
+static void   handleLine(const String &line, bool fromBT);
+static void   fallStart();
+static void   fallCancel();
+static void   fallExpire();
+static bool   loraInit();
+static bool   mpuInit();
+static void   lcdInit();
+static void   printStatus();
+
+// ============================================================================
+//  Small helpers
+// ============================================================================
+static String fmtCoord(double v) { return String(v, 6); }
+
+static void locStrings(const Loc &l, String &lat, String &lon) {
+  if (l.valid) { lat = fmtCoord(l.lat); lon = fmtCoord(l.lon); }
+  else         { lat = "NA";            lon = "NA"; }
 }
 
-void lcdHardwareInit() {
+static int splitFields(const String &s, char sep, String *out, int maxParts) {
+  int n = 0, start = 0;
+  while (n < maxParts - 1) {
+    int i = s.indexOf(sep, start);
+    if (i < 0) break;
+    out[n++] = s.substring(start, i);
+    start = i + 1;
+  }
+  out[n++] = s.substring(start);
+  return n;
+}
+
+static String sanitizeText(const String &in) {
+  String s;
+  s.reserve(in.length());
+  for (unsigned i = 0; i < in.length(); i++) {
+    char c = in[i];
+    if (c == '|') c = '/';
+    else if (c == '\r' || c == '\n') c = ' ';
+    s += c;
+  }
+  s.trim();
+  if (s.length() > MAX_TEXT_LEN) s = s.substring(0, MAX_TEXT_LEN);
+  return s;
+}
+
+static bool looksNumeric(const String &s) {
+  if (s.length() == 0) return false;
+  bool digit = false;
+  for (unsigned i = 0; i < s.length(); i++) {
+    char c = s[i];
+    if (c >= '0' && c <= '9') digit = true;
+    else if (c != '-' && c != '+' && c != '.') return false;
+  }
+  return digit;
+}
+
+static uint16_t nextPacketId() {
+  if (idCounter == 0) idCounter = (uint16_t)(esp_random() % 60000UL) + 1;
+  idCounter++;
+  if (idCounter == 0) idCounter = 1;
+  return idCounter;
+}
+
+static uint32_t makeKey(char type, const String &sender, uint16_t id) {
+  return ((uint32_t)(uint8_t)type << 24) | ((uint32_t)(uint8_t)sender[0] << 16) | id;
+}
+
+static bool seenBefore(uint32_t key) {
+  for (int i = 0; i < SEEN_SIZE; i++) if (seenKeys[i] == key) return true;
+  return false;
+}
+
+static void rememberKey(uint32_t key) {
+  seenKeys[seenIdx] = key;
+  seenIdx = (seenIdx + 1) % SEEN_SIZE;
+}
+
+// ============================================================================
+//  Location (local GPS first, phone fallback second)
+// ============================================================================
+static Loc currentLoc() {
+  Loc l = {false, 0.0, 0.0, "NONE"};
+  if (gps.location.isValid() && gps.location.age() < GPS_LOCAL_MAX_AGE_MS) {
+    l.valid = true; l.lat = gps.location.lat(); l.lon = gps.location.lng(); l.src = "GPS";
+  } else if (phoneValid && (millis() - phoneMs) < PHONE_GPS_MAX_AGE_MS) {
+    l.valid = true; l.lat = phoneLat; l.lon = phoneLon; l.src = "PHONE";
+  }
+  return l;
+}
+
+static void handlePhoneGps(const String &args) {
+  int c = args.indexOf(',');
+  if (c < 0) { Serial.println("[GPS] phone GPS rejected (format)"); return; }
+  String sl = args.substring(0, c), so = args.substring(c + 1);
+  sl.trim(); so.trim();
+  if (!looksNumeric(sl) || !looksNumeric(so)) { Serial.println("[GPS] phone GPS rejected (not numeric)"); return; }
+  double lat = sl.toDouble(), lon = so.toDouble();
+  bool ok = !isnan(lat) && !isnan(lon) && !isinf(lat) && !isinf(lon) &&
+            lat >= -90.0 && lat <= 90.0 && lon >= -180.0 && lon <= 180.0 &&
+            !(fabs(lat) < 1e-9 && fabs(lon) < 1e-9);
+  if (!ok) { Serial.println("[GPS] phone GPS rejected (invalid / 0,0)"); return; }
+  phoneLat = lat; phoneLon = lon; phoneMs = millis(); phoneValid = true;
+  Serial.printf("[GPS] phone GPS stored: %s,%s\n", fmtCoord(lat).c_str(), fmtCoord(lon).c_str());
+}
+
+// ============================================================================
+//  Output to phone (+ echo to serial monitor)
+// ============================================================================
+static void emit(const String &line, bool echoSerial) {
+  if (echoSerial) { Serial.print("[EVT] "); Serial.println(line); }
+  if (btConnected) {
+    String s = line + "\n";
+    SerialBT.write((const uint8_t *)s.c_str(), s.length());
+  }
+}
+
+// ============================================================================
+//  Buzzer
+// ============================================================================
+static void beep(uint32_t ms) {
+  beepUntilMs = millis() + ms;
+  beepActive = true;
+}
+
+static void buzzerUpdate() {
+  uint32_t now = millis();
+  bool on = false;
+  if (beepActive) {
+    if ((int32_t)(beepUntilMs - now) > 0) on = true; else beepActive = false;
+  }
+  if (!on) {
+    if (fallActive) {
+      uint32_t elapsed = now - fallStartMs;
+      uint32_t left = (elapsed >= FALL_COUNTDOWN_MS) ? 0 : (FALL_COUNTDOWN_MS - elapsed);
+      uint32_t period = (left > 10000) ? 1000 : 300;
+      uint32_t onTime = (left > 10000) ? 200 : 150;
+      on = (elapsed % period) < onTime;
+    } else if (sosAlertActive && !sosBuzzerMuted && (now - sosAlertStartMs) < SOS_BUZZ_MAX_MS) {
+      on = (now % 1000) < 300;
+    }
+  }
+  digitalWrite(BUZZER_PIN, on ? HIGH : LOW);
+}
+
+// ============================================================================
+//  LCD
+// ============================================================================
+static bool i2cPresent(uint8_t addr) {
+  Wire.beginTransmission(addr);
+  return Wire.endTransmission() == 0;
+}
+
+static uint8_t lcdScanAddress() {
+  for (uint8_t a = 0x20; a <= 0x27; a++) if (i2cPresent(a)) return a;
+  for (uint8_t a = 0x38; a <= 0x3F; a++) if (i2cPresent(a)) return a;
+  return 0;
+}
+
+static void lcdInit() {
+  uint8_t found = lcdScanAddress();
+  uint8_t addr = found ? found : 0x27;
+  if (lcd) { delete lcd; lcd = nullptr; }
+  lcdAddr = addr;
+  lcd = new LiquidCrystal_I2C(lcdAddr, 16, 2);
   lcd->init();
   lcd->backlight();
   lcd->clear();
-  shown1 = "";
-  shown2 = "";
+  Wire.setClock(100000);
+  Wire.setTimeOut(50);
+  lcdCache[0] = ""; lcdCache[1] = "";
+  Serial.printf("[LCD] address 0x%02X (%s)\n", lcdAddr, found ? "detected" : "fallback");
 }
 
-void lcdWrite(const String &l1, const String &l2) {
-  if (lcd == nullptr) return;
-  String a = l1.substring(0, 16);
-  String b = l2.substring(0, 16);
-  while (a.length() < 16) a += ' ';
-  while (b.length() < 16) b += ' ';
-  if (a == shown1 && b == shown2) return;
-  lcd->setCursor(0, 0);
-  lcd->print(a);
-  lcd->setCursor(0, 1);
-  lcd->print(b);
-  shown1 = a;
-  shown2 = b;
+static void lcdPrintRow(uint8_t row, String text) {
+  if (!lcd) return;
+  if (text.length() > 16) text = text.substring(0, 16);
+  while (text.length() < 16) text += ' ';
+  if (text == lcdCache[row]) return;
+  lcdCache[row] = text;
+  lcd->setCursor(0, row);
+  lcd->print(text);
 }
 
-void showTemp(const String &l1, const String &l2, unsigned long ms) {
-  temp1 = l1;
-  temp2 = l2;
-  tempUntil = millis() + ms;
-  lcdWrite(l1, l2);
+static void showBanner(const String &l0, const String &l1, uint32_t ms) {
+  bannerL0 = l0; bannerL1 = l1;
+  bannerUntilMs = millis() + ms;
+  bannerActive = true;
+  lastLcdMs = 0;   // refresh on next loop
 }
 
-// Recovery: rewrite the text every 2 s and re-initialise the LCD every 30 s,
-// so a brown-out or loose wire cannot leave the screen blank for good.
-void lcdMaintenance() {
-  if (lcd == nullptr) return;
-  unsigned long now = millis();
-  if (now - lastLcdReinit > 30000UL) {
-    lastLcdReinit = now;
-    lastLcdRefresh = now;
-    lcdHardwareInit();
-  } else if (now - lastLcdRefresh > 2000UL) {
-    lastLcdRefresh = now;
-    shown1 = "";
-    shown2 = "";
+static void lcdUpdate() {
+  uint32_t now = millis();
+  if (now - lastLcdMs < LCD_REFRESH_MS) return;
+  lastLcdMs = now;
+
+  String l0, l1;
+  if (fallActive) {
+    uint32_t elapsed = now - fallStartMs;
+    uint32_t left = (elapsed >= FALL_COUNTDOWN_MS) ? 0 : (FALL_COUNTDOWN_MS - elapsed) / 1000;
+    l0 = "FALL DETECTED!";
+    l1 = "SOS in " + String(left) + "s";
+  } else if (bannerActive && (int32_t)(bannerUntilMs - now) > 0) {
+    l0 = bannerL0; l1 = bannerL1;
+  } else if (sosAlertActive) {
+    bannerActive = false;
+    l0 = "SOS FROM NODE " + activeSosFrom;
+    bool hasLoc = (activeSosLat != "NA" && activeSosLon != "NA");
+    if (hasLoc) {
+      int page = (now / 2000) % 3;
+      if (page == 0)      l1 = "Lat:" + activeSosLat;
+      else if (page == 1) l1 = "Lon:" + activeSosLon;
+      else                l1 = "3x btn = READ";
+    } else {
+      int page = (now / 2000) % 2;
+      l1 = (page == 0) ? "No GPS fix" : "3x btn = READ";
+    }
+  } else {
+    bannerActive = false;
+    Loc loc = currentLoc();
+    const char *tag = (strcmp(loc.src, "GPS") == 0) ? "FIX" : (strcmp(loc.src, "PHONE") == 0) ? "PHN" : "---";
+    l0 = "Node " + gMyId + " GPS:" + String(tag);
+    if (!loraReady) l1 = "LoRa FAIL retry";
+    else            l1 = btConnected ? "BT:ON  Ready" : "BT:off Ready";
+  }
+  lcdPrintRow(0, l0);
+  lcdPrintRow(1, l1);
+}
+
+// ============================================================================
+//  LoRa
+// ============================================================================
+static bool loraInit() {
+  SPI.begin(LORA_SCK, LORA_MISO, LORA_MOSI, LORA_CS);
+  LoRa.setPins(LORA_CS, LORA_RST, LORA_DIO0);
+  if (!LoRa.begin(LORA_FREQ_HZ)) {
+    Serial.println("[LoRa] init FAILED (check wiring / 3.3V / antenna)");
+    return false;
+  }
+  LoRa.setSyncWord(LORA_SYNC_WORD);
+  LoRa.setSpreadingFactor(LORA_SF);
+  LoRa.setSignalBandwidth(LORA_BW_HZ);
+  LoRa.setCodingRate4(LORA_CR_DENOM);
+  LoRa.setTxPower(LORA_TX_POWER_DBM);
+  LoRa.enableCrc();
+  LoRa.receive();
+  Serial.println("[LoRa] ready: 433 MHz SF7 BW125 CR4/5 sync 0x12 17 dBm CRC on");
+  return true;
+}
+
+static bool loraSendRaw(const String &frame) {
+  if (!loraReady) return false;
+  if (!LoRa.beginPacket()) { LoRa.receive(); return false; }
+  LoRa.print(frame);
+  int r = LoRa.endPacket();
+  LoRa.receive();
+  return r == 1;
+}
+
+static void sendAck(const String &dest, uint16_t id) {
+  delay(25);   // let the sender switch from TX to RX
+  String frame = "A|" + gMyId + "|" + dest + "|" + String(id);
+  Serial.printf("[LoRa TX] ACK  %s\n", frame.c_str());
+  loraSendRaw(frame);
+}
+
+static bool sendReliable(char type, const String &dest, uint16_t id, const String &payload) {
+  BusyGuard guard;
+  if (!loraReady) { Serial.println("[LoRa TX] radio not ready"); return false; }
+
+  String frame;
+  frame.reserve(160);
+  frame += type; frame += '|'; frame += gMyId; frame += '|'; frame += dest; frame += '|'; frame += String(id);
+  if (type == 'D') { frame += '|'; frame += payload; }
+
+  waitingAckId = id;
+  ackReceived = false;
+  bool ok = false;
+
+  for (int attempt = 1; attempt <= MAX_ATTEMPTS && !ok; attempt++) {
+    Serial.printf("[LoRa TX] try %d/%d: %s\n", attempt, MAX_ATTEMPTS, frame.c_str());
+    loraSendRaw(frame);
+    uint32_t t0 = millis();
+    while (millis() - t0 < ACK_TIMEOUT_MS) {
+      pump();
+      if (ackReceived) { ok = true; break; }
+      delay(2);
+    }
+    if (!ok) Serial.printf("[LoRa TX] no ACK for id %u (attempt %d)\n", id, attempt);
+  }
+  waitingAckId = 0;
+  Serial.printf("[LoRa TX] id %u %s\n", id, ok ? "ACKED" : "FAILED");
+  return ok;
+}
+
+static void handleIncomingData(const String &from, uint16_t id, const String &rawPayload) {
+  String payload = rawPayload;
+  payload.replace("\r", " "); payload.replace("\n", " ");
+  payload.trim();
+
+  if (payload.startsWith("SOS,")) {
+    String f[5];
+    int n = splitFields(payload, ',', f, 5);
+    String reason = (n >= 2) ? f[1] : String("UNKNOWN");
+    String lat = "NA", lon = "NA", src = "NONE";
+    if (n >= 5) { lat = f[2]; lon = f[3]; src = f[4]; lat.trim(); lon.trim(); src.trim(); }
+    activeSosFrom = from; activeSosReason = reason; activeSosId = id;
+    activeSosLat = lat; activeSosLon = lon; activeSosSrc = src;
+    sosAlertActive = true;
+    sosBuzzerMuted = false;
+    sosAlertStartMs = millis();
+    emit("SOS_IN," + from + "," + reason + "," + lat + "," + lon + "," + src, true);
+    showBanner("SOS FROM NODE " + from, reason, 3000);
+    beep(500);
+  } else {
+    if (payload.length() > MAX_TEXT_LEN) payload = payload.substring(0, MAX_TEXT_LEN);
+    emit("MSG_IN," + from + "," + payload, true);
+    showBanner("MSG from " + from, payload, 3500);
+    beep(150);
   }
 }
 
-// ====================== GPS HELPERS ======================
-void pollGps() {
-  while (gpsSerial.available()) {
-    gps.encode(gpsSerial.read());
-  }
+static void handleIncomingRead(const String &from) {
+  emit("SOS_READ," + from, true);
+  showBanner("SOS READ by " + from, "Help is aware", 4000);
+  beep(400);
 }
 
-bool gpsHasFix() {
-  return gps.location.isValid() && gps.location.age() < GPS_MAX_AGE_MS;
-}
+static void pollRadio() {
+  if (!loraReady) return;
+  int size = LoRa.parsePacket();
+  if (size <= 0) return;
 
-bool phoneGpsFresh() {
-  return phoneGpsValid && (millis() - phoneGpsTime) < PHONE_GPS_MAX_AGE_MS;
-}
+  String pkt;
+  pkt.reserve(size + 1);
+  while (LoRa.available()) pkt += (char)LoRa.read();
+  Serial.printf("[LoRa RX] \"%s\" rssi=%d snr=%.1f\n", pkt.c_str(), LoRa.packetRssi(), LoRa.packetSnr());
 
-// Best location available right now (no waiting): NEO-6M first, then phone.
-bool getLocationNow(String &lat, String &lon, String &src) {
-  if (gpsHasFix()) {
-    lat = String(gps.location.lat(), 6);
-    lon = String(gps.location.lng(), 6);
-    src = "GPS";
-    return true;
-  }
-  if (phoneGpsFresh()) {
-    lat = String(phoneLat, 6);
-    lon = String(phoneLon, 6);
-    src = "PHONE";
-    return true;
-  }
-  return false;
-}
+  if (pkt.length() < 7 || pkt[1] != '|') return;
+  char type = pkt[0];
+  if (type != 'D' && type != 'A' && type != 'R') return;
 
-// ====================== BLUETOOTH ======================
-void btSend(const String &line) {
-  if (SerialBT.hasClient()) SerialBT.println(line);
-}
+  String f[5];
+  int n = splitFields(pkt, '|', f, (type == 'D') ? 5 : 4);
+  if (n < 4 || (type == 'D' && n < 5)) return;
 
-void notifyPhone(const String &line) {
-  Serial.println("[BT>] " + line);
-  btSend(line);
-}
+  const String &sender = f[1];
+  const String &dest = f[2];
+  long idl = f[3].toInt();
+  if (idl < 1 || idl > 65535) return;
+  uint16_t id = (uint16_t)idl;
 
-void handlePhoneGps(const String &line) {            // "GPS,lat,lon"
-  String r = line.substring(4);
-  int c = r.indexOf(',');
-  if (c <= 0) return;
-  double la = r.substring(0, c).toDouble();
-  double lo = r.substring(c + 1).toDouble();
-  if (fabs(la) > 90.0 || fabs(lo) > 180.0) return;
-  if (la == 0.0 && lo == 0.0) return;                // phone has no real location
-  phoneLat = la;
-  phoneLon = lo;
-  phoneGpsValid = true;
-  phoneGpsTime = millis();
-}
+  if (sender == gMyId) return;
+  if (dest != gMyId && dest != "*") { Serial.println("[LoRa RX] not for this node, ignored"); return; }
 
-// Handles parsed lines from Bluetooth
-void handleBtLine(String line) {
-  line.trim();
-  if (line.length() == 0) return;
-  Serial.println("[BT<] " + line);
-
-  String up = line;
-  up.toUpperCase();
-  if (up.startsWith("GPS,")) {          // handled immediately
-    handlePhoneGps(line);
+  if (type == 'A') {
+    if (waitingAckId != 0 && id == waitingAckId && sender == gPeerId) ackReceived = true;
     return;
   }
-  if (pendingCmd.length() == 0) pendingCmd = line;
-  else btSend("ERR,BUSY");
+
+  // D or R: always ACK (earlier ACK may have been lost), process only once
+  sendAck(sender, id);
+  uint32_t key = makeKey(type, sender, id);
+  if (seenBefore(key)) { Serial.printf("[LoRa RX] duplicate id %u ignored\n", id); return; }
+  rememberKey(key);
+
+  if (type == 'D') handleIncomingData(sender, id, f[4]);
+  else             handleIncomingRead(sender);
 }
 
-// Reads Bluetooth text. GPS lines are handled at once; every other command is
-// stored in a single slot and run later from loop() (never in the middle of a send).
-void btReadLines() {
-  while (SerialBT.available()) {
-    char c = SerialBT.read();
-    lastBtByteTime = millis();
-
-    // debug: shows exactly what the app sends (hex)
-    Serial.print("[BT raw] 0x");
-    Serial.println((uint8_t)c, HEX);
-
-    if (c == '\n' || c == '\r') {
-      if (btBuf.length() > 0) {
-        String line = btBuf;
-        btBuf = "";
-        handleBtLine(line);
-      }
-    } else if (btBuf.length() < 160) {
-      btBuf += c;
-    }
-  }
-
-  // App sent text without a newline: finish the line after a short pause
-  if (btBuf.length() > 0 && (millis() - lastBtByteTime) > BT_IDLE_FLUSH_MS) {
-    String line = btBuf;
-    btBuf = "";
-    handleBtLine(line);
-  }
+// ============================================================================
+//  High-level actions
+// ============================================================================
+static void sendTextMessage(const String &raw) {
+  String text = sanitizeText(raw);
+  if (text.length() == 0) return;
+  BusyGuard guard;
+  showBanner("Sending msg...", text, 1500);
+  uint16_t id = nextPacketId();
+  bool ok = sendReliable('D', gPeerId, id, text);
+  emit(ok ? "MSG_SENT,OK" : "MSG_SENT,FAIL", true);
+  showBanner(ok ? "Msg sent OK" : "Msg FAILED", text, 2500);
+  beep(ok ? 120 : 700);
 }
 
-void sendStatus() {
-  String lat, lon, src;
-  if (!getLocationNow(lat, lon, src)) {
-    src = "NONE";
-    lat = "NA";
-    lon = "NA";
-  }
-  btSend("STATUS," + MY_ID + "," + src + "," + lat + "," + lon + "," +
-         String(fallActive ? 1 : 0) + "," + String(sosAlertActive ? 1 : 0));
-}
-
-void handleBluetoothConnection() {
-  bool connected = SerialBT.hasClient();
-  if (connected && !btWasConnected) {
-    Serial.println("[BT] phone connected");
-    btSend("HELLO,NODE " + MY_ID);
-    sendStatus();
-  } else if (!connected && btWasConnected) {
-    Serial.println("[BT] phone disconnected");
-  }
-  btWasConnected = connected;
-
-  if (connected && millis() - lastStatus > 5000UL) {
-    lastStatus = millis();
-    sendStatus();
-  }
-}
-
-// Location for an SOS: NEO-6M, else phone. If neither is available, ask the
-// phone for its location and wait a short time for the answer.
-bool getLocationForSos(String &lat, String &lon, String &src) {
-  if (getLocationNow(lat, lon, src)) return true;
-
-  if (SerialBT.hasClient()) {
-    notifyPhone("NEED_GPS");
-    unsigned long before = phoneGpsTime;
-    unsigned long start = millis();
-    while (millis() - start < PHONE_GPS_WAIT_MS) {
-      pollGps();
-      btReadLines();
-      pollLoRa();
-      updateIndicators();
-      if (phoneGpsFresh() && phoneGpsTime != before) break;
+static void sendSos(const String &reason) {
+  BusyGuard guard;
+  Loc loc = currentLoc();
+  if (!loc.valid) {
+    emit("NEED_GPS", true);
+    uint32_t t0 = millis();
+    while (millis() - t0 < NEED_GPS_WAIT_MS) {
+      pump();
+      loc = currentLoc();
+      if (loc.valid) break;
       delay(5);
     }
-    return getLocationNow(lat, lon, src);
-  }
-  return false;
-}
-
-// ====================== BUZZER / LED ======================
-void beepFor(unsigned long ms) {
-  beepUntil = millis() + ms;
-}
-
-void updateIndicators() {
-  unsigned long now = millis();
-  bool on = false;
-
-  if (fallActive) {
-    unsigned long elapsed = now - fallStart;
-    unsigned long remaining = (elapsed >= FALL_COUNTDOWN_MS) ? 0 : (FALL_COUNTDOWN_MS - elapsed);
-    unsigned long period = (remaining < 20000UL) ? 300 : 1000;
-    on = (now % period) < 150;
-  } else if (sosAlertActive) {
-    on = (now % 1000) < 500;
-  } else if (now < beepUntil) {
-    on = true;
   }
 
-  digitalWrite(BUZZER_PIN, on ? HIGH : LOW);
-  digitalWrite(LED_PIN, on ? HIGH : LOW);
+  String lat, lon, src = loc.valid ? String(loc.src) : String("NONE");
+  locStrings(loc, lat, lon);
+  String payload = loc.valid ? ("SOS," + reason + "," + lat + "," + lon + "," + src)
+                             : ("SOS," + reason + ",GPS_NO_FIX");
+
+  emit("SOS_SENDING," + reason + "," + lat + "," + lon + "," + src, true);
+  showBanner("SOS SENDING...", reason, 2000);
+
+  uint16_t id = nextPacketId();
+  bool ok = sendReliable('D', gPeerId, id, payload);
+  emit(ok ? "SOS_SENT,OK" : "SOS_SENT,FAIL", true);
+  showBanner(ok ? "SOS SENT OK" : "SOS FAILED!", ok ? "Peer got it" : "No ACK - retry", 3000);
+  beep(ok ? 600 : 1500);
 }
 
-// ====================== LORA: LOW LEVEL ======================
-void sendRaw(const String &s) {
-  LoRa.beginPacket();
-  LoRa.print(s);
-  LoRa.endPacket();
-  LoRa.receive();
-  Serial.println("[TX] " + s);
-}
-
-void sendAck(const String &to, unsigned long id) {
-  sendRaw("A|" + MY_ID + "|" + to + "|" + String(id));
-}
-
-bool decodePacket(const String &raw, Packet &p) {
-  int i1 = raw.indexOf('|');
-  if (i1 != 1) return false;
-  int i2 = raw.indexOf('|', i1 + 1);
-  if (i2 < 0) return false;
-  int i3 = raw.indexOf('|', i2 + 1);
-  if (i3 < 0) return false;
-
-  p.type = raw.charAt(0);
-  p.from = raw.substring(i1 + 1, i2);
-  p.to   = raw.substring(i2 + 1, i3);
-
-  if (p.type == 'D') {
-    int i4 = raw.indexOf('|', i3 + 1);
-    if (i4 < 0) return false;
-    p.id = raw.substring(i3 + 1, i4).toInt();
-    p.payload = raw.substring(i4 + 1);
-    return true;
-  } else if (p.type == 'A' || p.type == 'R') {
-    p.id = raw.substring(i3 + 1).toInt();
-    p.payload = "";
-    return true;
-  }
-  return false;
-}
-
-// ====================== LORA: HANDLE INCOMING ======================
-void handleIncomingSos(const Packet &p) {
-  String rest = p.payload.substring(4);              // after "SOS,"
-  int c = rest.indexOf(',');
-  sosReason = (c < 0) ? rest : rest.substring(0, c);
-  String loc = (c < 0) ? "" : rest.substring(c + 1);
-
-  sosHasGps = false;
-  sosLat = "";
-  sosLon = "";
-  sosSrc = "";
-  if (loc.length() > 0 && !loc.startsWith("GPS_NO_FIX")) {
-    int c2 = loc.indexOf(',');
-    if (c2 > 0) {
-      sosLat = loc.substring(0, c2);
-      String r2 = loc.substring(c2 + 1);
-      int c3 = r2.indexOf(',');
-      if (c3 < 0) {
-        sosLon = r2;
-        sosSrc = "GPS";
-      } else {
-        sosLon = r2.substring(0, c3);
-        sosSrc = r2.substring(c3 + 1);
-      }
-      sosHasGps = true;
-    }
-  }
-
-  sosId = p.id;
-  sosFrom = p.from;
-  sosAlertActive = true;
-  tempUntil = 0;
-
-  Serial.println("!!! SOS from " + sosFrom + " reason=" + sosReason);
-  if (sosHasGps) {
-    Serial.println("    Location (" + sosSrc + "): " + sosLat + "," + sosLon);
-    Serial.println("    Map: https://maps.google.com/?q=" + sosLat + "," + sosLon);
-  } else {
-    Serial.println("    Location: GPS_NO_FIX");
-  }
-  Serial.println("    Triple-press the button to confirm you read it.");
-
-  notifyPhone("SOS_IN," + sosFrom + "," + sosReason + "," +
-              (sosHasGps ? sosLat : String("NA")) + "," +
-              (sosHasGps ? sosLon : String("NA")) + "," +
-              (sosHasGps ? sosSrc : String("NONE")));
-}
-
-void handleIncomingText(const Packet &p) {
-  Serial.println("[MSG from " + p.from + "] " + p.payload);
-  notifyPhone("MSG_IN," + p.from + "," + p.payload);
-  String l1 = p.from + ":" + p.payload.substring(0, 14);
-  String l2 = (p.payload.length() > 14) ? p.payload.substring(14, 30) : "";
-  showTemp(l1, l2, 8000);
-  beepFor(200);
-}
-
-void handlePacket(const Packet &p, int rssi) {
-  Serial.println("[RX] type=" + String(p.type) + " from=" + p.from + " id=" + String(p.id) +
-                 " rssi=" + String(rssi));
-
-  if (p.type == 'A') {
-    lastAckId = p.id;
-    return;
-  }
-
-  if (p.type == 'D') {
-    sendAck(p.from, p.id);
-    if (p.id == lastRxId) {
-      Serial.println("[RX] duplicate ignored");
-      return;
-    }
-    lastRxId = p.id;
-    if (p.payload.startsWith("SOS,")) handleIncomingSos(p);
-    else handleIncomingText(p);
-    return;
-  }
-
-  if (p.type == 'R') {
-    sendAck(p.from, p.id);
-    if (lastSentSosId != 0 && p.id == lastSentSosId) {
-      Serial.println("[SOS READ] Node " + p.from + " has read your SOS.");
-      notifyPhone("SOS_READ," + p.from);
-      showTemp("SOS READ by " + p.from, "Help is aware", 10000);
-      beepFor(1000);
-    }
-    return;
-  }
-}
-
-void pollLoRa() {
-  int size = LoRa.parsePacket();
-  if (size == 0) return;
-
-  String raw = "";
-  while (LoRa.available()) raw += (char)LoRa.read();
-  int rssi = LoRa.packetRssi();
-
-  Packet p;
-  if (!decodePacket(raw, p)) {
-    Serial.println("[RX] ignored (bad format): " + raw);
-    return;
-  }
-  if (p.to != MY_ID || p.from != PEER_ID) return;
-  handlePacket(p, rssi);
-}
-
-// ====================== RELIABLE SEND (ACK + RETRY) ======================
-// Sends immediately, waits up to 1.5 s for the matching ACK, max 4 attempts.
-bool sendReliable(const String &packet, unsigned long expectedId) {
-  lastAckId = 0;
-
-  for (int attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-    Serial.println("[SEND] attempt " + String(attempt) + "/" + String(MAX_ATTEMPTS));
-    sendRaw(packet);
-
-    unsigned long start = millis();
-    while (millis() - start < ACK_WAIT_MS) {
-      pollLoRa();
-      pollGps();
-      btReadLines();
-      updateIndicators();
-      if (lastAckId == expectedId) {
-        Serial.println("[SEND] ACK received");
-        return true;
-      }
-      delay(1);
-    }
-  }
-  Serial.println("[SEND] FAILED - no ACK");
-  return false;
-}
-
-unsigned long newMsgId() {
-  nextMsgId++;
-  if (nextMsgId == 0) nextMsgId = 1;
-  return nextMsgId;
-}
-
-// ====================== SEND TEXT / SOS ======================
-void sendText(String text) {
-  text.trim();
-  text.replace('|', '/');
-  if (text.length() == 0) return;
-  if (text.length() > MAX_TEXT_LEN) text = text.substring(0, MAX_TEXT_LEN);
-
-  unsigned long id = newMsgId();
-  String packet = "D|" + MY_ID + "|" + PEER_ID + "|" + String(id) + "|" + text;
-
-  showTemp("Sending...", text.substring(0, 16), 6000);
-  if (sendReliable(packet, id)) {
-    showTemp("Message sent", "ACK received", 3000);
-    notifyPhone("MSG_SENT,OK");
-  } else {
-    showTemp("Send FAILED", "No ACK", 4000);
-    notifyPhone("MSG_SENT,FAIL");
-  }
-}
-
-void sendSos(const String &reason) {
-  showTemp("SENDING SOS...", reason, 7000);
-  beepFor(300);
-
-  String lat, lon, src;
-  bool haveLoc = getLocationForSos(lat, lon, src);     // NEO-6M, else phone
-  String loc = haveLoc ? (lat + "," + lon + "," + src) : String("GPS_NO_FIX");
-
-  unsigned long id = newMsgId();
-  lastSentSosId = id;
-  String payload = "SOS," + reason + "," + loc;
-  String packet = "D|" + MY_ID + "|" + PEER_ID + "|" + String(id) + "|" + payload;
-
-  Serial.println("[SOS] sending: " + payload);
-  notifyPhone("SOS_SENDING," + reason + "," +
-              (haveLoc ? lat : String("NA")) + "," +
-              (haveLoc ? lon : String("NA")) + "," +
-              (haveLoc ? src : String("NONE")));
-
-  if (sendReliable(packet, id)) {
-    showTemp("SOS DELIVERED", "Wait for READ", 6000);
-    notifyPhone("SOS_SENT,OK");
-  } else {
-    showTemp("SOS NOT ACKED!", "Press to retry", 6000);
-    notifyPhone("SOS_SENT,FAIL");
-  }
-}
-
-void confirmSosRead() {
+static void sendRead(bool fromPhone) {
+  sosBuzzerMuted = true;
+  buzzerUpdate();
   if (!sosAlertActive) {
-    showTemp("No SOS to read", "", 2000);
+    Serial.println("[READ] no active incoming SOS");
+    if (!fromPhone) {
+      emit("READ_SENT,FAIL", true);
+      showBanner("No active SOS", "", 1500);
+    }
     return;
   }
-  String packet = "R|" + MY_ID + "|" + sosFrom + "|" + String(sosId);
-  showTemp("Sending READ...", "", 6000);
-
-  if (sendReliable(packet, sosId)) {
+  BusyGuard guard;
+  bool ok = sendReliable('R', activeSosFrom, activeSosId, "");
+  emit(ok ? "READ_SENT,OK" : "READ_SENT,FAIL", true);
+  if (ok) {
     sosAlertActive = false;
-    showTemp("READ sent", "SOS acknowledged", 4000);
-    notifyPhone("READ_SENT,OK");
+    sosBuzzerMuted = false;
+    showBanner("READ sent", "to NODE " + activeSosFrom, 2500);
+    beep(200);
+  } else if (fromPhone) {
+    sosAlertActive = false;
+    sosBuzzerMuted = false;
+    showBanner("Alert silenced", "Phone acknowledged", 2500);
   } else {
-    showTemp("READ not sent", "3 presses=retry", 4000);   // alert stays active
-    notifyPhone("READ_SENT,FAIL");
+    showBanner("READ FAILED", "try again", 2500);
+    beep(800);
   }
 }
 
-// ====================== BUTTON ======================
-// 1 press = SOS, 2 presses = nothing, 3 presses = confirm SOS read.
-void handleButton() {
-  unsigned long now = millis();
-  bool reading = digitalRead(BUTTON_PIN);
-
-  if (reading != lastReading) {
-    lastDebounceTime = now;
-    lastReading = reading;
-  }
-
-  if ((now - lastDebounceTime) > DEBOUNCE_MS && reading != stableState) {
-    stableState = reading;
-    if (stableState == LOW) {
-      pressCount++;
-    } else {
-      lastReleaseTime = now;
-    }
-  }
-
-  if (pressCount > 0 && stableState == HIGH && (now - lastReleaseTime) > MULTI_PRESS_GAP_MS) {
-    int count = pressCount;
-    pressCount = 0;
-    Serial.println("[BTN] presses = " + String(count));
-
-    if (count == 1) {
-      sendSos("MANUAL");
-    } else if (count == 2) {
-      Serial.println("[BTN] two presses: ignored");
-    } else if (count == 3) {
-      confirmSosRead();
-    } else {
-      Serial.println("[BTN] too many presses: ignored");
-    }
-  }
-}
-
-// ====================== FALL DETECTION ======================
-// Logic: sudden hard impact (>= 2.8 g) -> if there is NO movement for 120 s,
-// an SOS is sent automatically. Sustained movement cancels it.
-void startFallCountdown() {
+// ============================================================================
+//  Fall detection
+// ============================================================================
+static void fallStart() {
   fallActive = true;
-  fallStart = millis();
-  moveHits = 0;
-  lastMoveHitTime = 0;
-  notifyPhone("FALL,START," + String(FALL_COUNTDOWN_MS / 1000));
+  fallStartMs = millis();
+  fallMoveCount = 0;
+  emit("FALL,START,120", true);
+  Serial.println("[FALL] countdown started (120 s)");
 }
 
-void handleFallDetection() {
+static void fallCancel() {
+  fallActive = false;
+  emit("FALL,CANCEL", true);
+  showBanner("FALL CANCELLED", "Movement seen", 2500);
+  beep(300);
+  Serial.println("[FALL] cancelled");
+}
+
+static void fallExpire() {
+  fallActive = false;
+  emit("FALL,SOS", true);
+  Serial.println("[FALL] no movement - sending FALL SOS");
+  sendSos("FALL");
+}
+
+static bool mpuInit() {
+  bool ok = mpu.begin(0x68, &Wire) || mpu.begin(0x69, &Wire);
+  if (ok) {
+    mpu.setAccelerometerRange(MPU6050_RANGE_8_G);
+    mpu.setGyroRange(MPU6050_RANGE_500_DEG);
+    mpu.setFilterBandwidth(MPU6050_BAND_44_HZ);
+    Serial.println("[MPU] ready: +/-8g, +/-500 dps, 44 Hz");
+  } else {
+    Serial.println("[MPU] not found - fall detection disabled (use /fall to test)");
+  }
+  return ok;
+}
+
+static void fallUpdate() {
+  uint32_t now = millis();
+  if (fallActive && (now - fallStartMs) >= FALL_COUNTDOWN_MS) { fallExpire(); return; }
   if (!mpuReady) return;
-  unsigned long now = millis();
-  if (now - lastImuRead < IMU_INTERVAL_MS) return;
-  lastImuRead = now;
+  if (now - lastImuMs < IMU_PERIOD_MS) return;
+  lastImuMs = now;
 
   sensors_event_t a, g, t;
   mpu.getEvent(&a, &g, &t);
-
-  float accelG = sqrt(a.acceleration.x * a.acceleration.x +
-                      a.acceleration.y * a.acceleration.y +
-                      a.acceleration.z * a.acceleration.z) / 9.80665f;
-  float gyroMag = sqrt(g.gyro.x * g.gyro.x +
-                       g.gyro.y * g.gyro.y +
-                       g.gyro.z * g.gyro.z);
+  float accelG = sqrtf(a.acceleration.x * a.acceleration.x +
+                       a.acceleration.y * a.acceleration.y +
+                       a.acceleration.z * a.acceleration.z) / 9.80665f;
+  float gyro = sqrtf(g.gyro.x * g.gyro.x + g.gyro.y * g.gyro.y + g.gyro.z * g.gyro.z);
+  if (isnan(accelG) || isnan(gyro)) return;
 
   if (!fallActive) {
-    if (now > fallCooldownUntil && accelG >= FALL_IMPACT_G) {
-      Serial.println("[FALL] impact " + String(accelG, 2) + " g - waiting for movement");
-      startFallCountdown();
+    if (accelG >= FALL_IMPACT_G) {
+      Serial.printf("[FALL] impact %.2f g\n", accelG);
+      fallStart();
     }
-    return;
-  }
-
-  unsigned long elapsed = now - fallStart;
-
-  if (elapsed >= FALL_GRACE_MS) {
-    bool moving = (fabs(accelG - 1.0f) > MOVE_ACCEL_DELTA_G) || (gyroMag > MOVE_GYRO_RAD_S);
+  } else if ((now - fallStartMs) >= FALL_GRACE_MS) {
+    bool moving = fabsf(accelG - 1.0f) > FALL_MOVE_ACCEL_DEV || gyro > FALL_MOVE_GYRO_RADS;
     if (moving) {
-      moveHits++;
-      lastMoveHitTime = now;
-    } else if (moveHits > 0 && (now - lastMoveHitTime) > 1000) {
-      moveHits = 0;                                  // movement must be sustained
-    }
-
-    if (moveHits >= MOVE_HITS_NEEDED) {
-      fallActive = false;
-      fallCooldownUntil = now + FALL_COOLDOWN_MS;
-      Serial.println("[FALL] movement detected - cancelled");
-      notifyPhone("FALL,CANCEL");
-      showTemp("Fall cancelled", "Movement seen", 4000);
-      return;
-    }
-  }
-
-  if (elapsed >= FALL_COUNTDOWN_MS) {
-    fallActive = false;
-    Serial.println("[FALL] no movement - sending SOS");
-    notifyPhone("FALL,SOS");
-    sendSos("FALL");
-    fallCooldownUntil = millis() + FALL_COOLDOWN_MS;
-  }
-}
-
-// ====================== DISPLAY ======================
-void updateDisplay() {
-  unsigned long now = millis();
-  if (now - lastDisplayUpdate < 250) return;
-  lastDisplayUpdate = now;
-
-  if (now < tempUntil) {
-    lcdWrite(temp1, temp2);
-    return;
-  }
-
-  if (fallActive) {
-    unsigned long elapsed = now - fallStart;
-    int secs = (elapsed >= FALL_COUNTDOWN_MS) ? 0 : (int)((FALL_COUNTDOWN_MS - elapsed) / 1000);
-    char buf[20];
-    snprintf(buf, sizeof(buf), "SOS in %3ds MOVE", secs);
-    lcdWrite("FALL DETECTED!", String(buf));
-    return;
-  }
-
-  if (sosAlertActive) {
-    bool page = ((now / 3000) % 2) == 0;
-    if (page || !sosHasGps) {
-      lcdWrite("!!SOS from " + sosFrom + "!!",
-               sosHasGps ? (sosSrc + " 3x=read") : String("No GPS 3x=read"));
+      if (++fallMoveCount >= FALL_MOVE_SAMPLES) fallCancel();
     } else {
-      lcdWrite(sosLat, sosLon);
+      fallMoveCount = 0;
     }
-    return;
   }
-
-  String gpsTxt = gpsHasFix() ? "FIX" : (phoneGpsFresh() ? "PHN" : "---");
-  String btTxt  = SerialBT.hasClient() ? "BT:ON " : "BT:off";
-  lcdWrite("Node " + MY_ID + " GPS:" + gpsTxt, btTxt + " Ready");
 }
 
-// ====================== COMMANDS (Serial Monitor + Bluetooth) ======================
-void processCommand(String line) {
+// ============================================================================
+//  Button (1 = SOS, 2 = ignored, 3 = READ)
+// ============================================================================
+static void buttonUpdate() {
+  uint32_t now = millis();
+  bool raw = digitalRead(BUTTON_PIN);
+  if (raw != btnRaw) { btnRaw = raw; btnChangeMs = now; }
+  if ((now - btnChangeMs) >= BTN_DEBOUNCE_MS && raw != btnStable) {
+    btnStable = raw;
+    if (btnStable == LOW) {
+      btnPressCount++;
+      btnLastPressMs = now;
+      beep(40);
+    }
+  }
+  if (btnPressCount > 0 && btnStable == HIGH && (now - btnLastPressMs) >= BTN_MULTI_WINDOW_MS) {
+    int presses = btnPressCount;
+    btnPressCount = 0;
+    Serial.printf("[BTN] %d press(es)\n", presses);
+    if (presses == 1)      sendSos("MANUAL");
+    else if (presses == 3) sendRead();
+    else                   Serial.println("[BTN] ignored");
+  }
+}
+
+// ============================================================================
+//  Command handling (Bluetooth + Serial monitor)
+// ============================================================================
+static void printHelp() {
+  Serial.println(F("--- Serial test commands ---"));
+  Serial.println(F("text         send LoRa message      /sos    MANUAL SOS"));
+  Serial.println(F("/fall        simulate fall          /cancel cancel fall countdown"));
+  Serial.println(F("/read        confirm incoming SOS   PING    -> PONG"));
+  Serial.println(F("/status      diagnostics            GPS,<lat>,<lon>  set phone GPS"));
+}
+
+static void printStatus() {
+  Loc loc = currentLoc();
+  String lat, lon;
+  locStrings(loc, lat, lon);
+  Serial.printf("[STAT] node=%s src=%s lat=%s lon=%s sats=%u chars=%lu bt=%d fall=%d sosAlert=%d lora=%d mpu=%d lcd=0x%02X\n",
+                gMyId.c_str(), loc.src, lat.c_str(), lon.c_str(),
+                gps.satellites.isValid() ? (unsigned)gps.satellites.value() : 0u,
+                (unsigned long)gps.charsProcessed(),
+                btConnected ? 1 : 0, fallActive ? 1 : 0, sosAlertActive ? 1 : 0,
+                loraReady ? 1 : 0, mpuReady ? 1 : 0, lcdAddr);
+}
+
+static void handleSerialSlash(const String &line) {
+  String cmd = line;
+  cmd.toLowerCase();
+  if (cmd == "/status")      { printStatus(); return; }
+  if (cmd == "/help")        { printHelp(); return; }
+  if (cmd == "/cancel")      { if (fallActive) fallCancel(); else Serial.println("[FALL] not active"); return; }
+  if (cmd == "/ping")        { emit("PONG", true); return; }
+  if (BusyGuard::depth > 0)  { emit("ERR,BUSY", true); return; }
+  if (cmd == "/sos")         { sendSos("MANUAL"); return; }
+  if (cmd == "/read")        { sendRead(); return; }
+  if (cmd == "/fall")        { if (fallActive) Serial.println("[FALL] already active"); else fallStart(); return; }
+  Serial.println("[CMD] unknown command, try /help");
+}
+
+static void handleLine(const String &rawLine, bool fromBT) {
+  String line = rawLine;
   line.trim();
   if (line.length() == 0) return;
+  Serial.printf("[%s<] %s\n", fromBT ? "BT" : "SER", line.c_str());
+
+  if (!fromBT && line[0] == '/') { handleSerialSlash(line); return; }
 
   String up = line;
   up.toUpperCase();
 
-  if (up == "/SOS" || up == "SOS") {
-    sendSos("MANUAL");
-  } else if (up == "/FALL") {                 // test only
-    if (!fallActive) {
-      Serial.println("[FALL] simulated fall");
-      startFallCountdown();
+  if (up.startsWith("GPS,")) { handlePhoneGps(line.substring(4)); return; }   // always immediate
+  if (up == "PING")          { emit("PONG", true); return; }
+  if (fromBT && up == "READ") {
+    sosBuzzerMuted = true;
+    buzzerUpdate();
+  }
+  if (BusyGuard::depth > 0)  { emit("ERR,BUSY", true); return; }
+
+  if (up.startsWith("MSG,")) sendTextMessage(line.substring(4));
+  else if (up == "SOS")      sendSos("MANUAL");
+  else if (up == "READ")     sendRead(fromBT);
+  else                       sendTextMessage(line);
+}
+
+static void dispatchReader(LineReader &r, bool fromBT) {
+  r.buf[r.len] = '\0';
+  String line(r.buf);
+  r.len = 0;
+  handleLine(line, fromBT);
+}
+
+static void readLines(Stream &s, LineReader &r, bool fromBT) {
+  while (s.available()) {
+    int c = s.read();
+    if (c < 0) break;
+    r.lastByteMs = millis();
+    if (c == '\n') {
+      if (r.len > 0) dispatchReader(r, fromBT);
+    } else if (c != '\r') {
+      if (r.len < RX_LINE_MAX) r.buf[r.len++] = (char)c;
     }
-  } else if (up == "/READ" || up == "READ") {
-    confirmSosRead();
-  } else if (up == "PING") {
-    notifyPhone("PONG");
-  } else if (up.startsWith("GPS,")) {
-    handlePhoneGps(line);
-  } else if (up.startsWith("MSG,") || up.startsWith("MSG:")) {
-    sendText(line.substring(4));
-  } else {
-    sendText(line);                           // plain text = message
+  }
+  if (r.len > 0 && (millis() - r.lastByteMs) >= IDLE_FLUSH_MS) dispatchReader(r, fromBT);
+}
+
+// ============================================================================
+//  Bluetooth
+// ============================================================================
+static void btCallback(esp_spp_cb_event_t event, esp_spp_cb_param_t *param) {
+  (void)param;
+  if (event == ESP_SPP_SRV_OPEN_EVT) {
+    btConnected = true;
+    helloDueMs = millis() + 600;
+    helloPending = true;
+  } else if (event == ESP_SPP_CLOSE_EVT) {
+    btConnected = false;
+    helloPending = false;
   }
 }
 
-void handleSerial() {
-  while (Serial.available()) {
-    char c = Serial.read();
-    if (c == '\n' || c == '\r') {
-      if (serialBuf.length() > 0) {
-        String line = serialBuf;
-        serialBuf = "";
-        processCommand(line);
-      }
-    } else if (serialBuf.length() < 150) {
-      serialBuf += c;
-    }
+// ============================================================================
+//  Background pump: GPS, Bluetooth, Serial, LoRa RX, buzzer
+//  (safe to call from inside blocking waits)
+// ============================================================================
+static void pump() {
+  while (GPSSerial.available()) gps.encode((char)GPSSerial.read());
+  readLines(SerialBT, btReader, true);
+  readLines(Serial, serReader, false);
+  pollRadio();
+  buzzerUpdate();
+}
+
+// ============================================================================
+//  Periodic tasks
+// ============================================================================
+static void statusUpdate() {
+  uint32_t now = millis();
+  if (now - lastStatusMs < STATUS_PERIOD_MS) return;
+  lastStatusMs = now;
+
+  Loc loc = currentLoc();
+  String lat, lon;
+  locStrings(loc, lat, lon);
+  String line = "STATUS," + gMyId + "," + String(loc.src) + "," + lat + "," + lon + "," +
+                String(fallActive ? 1 : 0) + "," + String(sosAlertActive ? 1 : 0);
+  emit(line, false);
+  printStatus();
+}
+
+static void housekeeping() {
+  uint32_t now = millis();
+
+  if (helloPending && (int32_t)(now - helloDueMs) >= 0) {
+    helloPending = false;
+    emit("HELLO," + gBtName, true);
+    lastStatusMs = 0;   // send STATUS right after HELLO
+  }
+
+  if (now - lastI2cRecoveryMs >= I2C_RECOVERY_MS) {
+    lastI2cRecoveryMs = now;
+    Wire.end();
+    Wire.begin(I2C_SDA, I2C_SCL);
+    Wire.setClock(100000);
+    Wire.setTimeOut(50);
+    lcdInit();
+    if (!mpuReady) mpuReady = mpuInit();
+  }
+
+  if (!loraReady && now - lastLoraRetryMs >= LORA_RETRY_MS) {
+    lastLoraRetryMs = now;
+    loraReady = loraInit();
   }
 }
 
-void runPendingCommand() {
-  if (pendingCmd.length() == 0) return;
-  String line = pendingCmd;
-  pendingCmd = "";
-  processCommand(line);
-}
-
-// ====================== SETUP ======================
+// ============================================================================
+//  Arduino entry points
+// ============================================================================
 void setup() {
   Serial.begin(115200);
-  delay(300);
-  Serial.println();
-  Serial.println("=== LoRa Trekker Node " + MY_ID + " ===");
+  delay(200);
 
-  pinMode(BUTTON_PIN, INPUT_PULLUP);
+  gMyId = NODE_ID;
+  gPeerId = (gMyId == "A") ? "B" : "A";
+  gBtName = "NODE " + gMyId;
+
   pinMode(BUZZER_PIN, OUTPUT);
-  pinMode(LED_PIN, OUTPUT);
   digitalWrite(BUZZER_PIN, LOW);
-  digitalWrite(LED_PIN, LOW);
+  pinMode(BUTTON_PIN, INPUT_PULLUP);
 
-  randomSeed(esp_random());
-  nextMsgId = random(1000, 900000);
+  Serial.println();
+  Serial.println("=======================================");
+  Serial.printf(" LoRa SOS %s  (peer: NODE %s)\n", gBtName.c_str(), gPeerId.c_str());
+  Serial.println("=======================================");
 
-  // I2C + LCD (address is detected automatically)
   Wire.begin(I2C_SDA, I2C_SCL);
-  delay(100);
-  uint8_t found = i2cScan();
-  if (found != 0) {
-    lcdAddr = found;
-    Serial.println("[LCD] using address 0x" + String(lcdAddr, HEX));
-  } else {
-    lcdAddr = 0x27;
-    Serial.println("[LCD] NOT FOUND on I2C. Check SDA=21, SCL=22, VCC=5V, GND. Trying 0x27 anyway.");
-  }
-  lcd = new LiquidCrystal_I2C(lcdAddr, 16, 2);
-  lcdHardwareInit();
-  lcdWrite("Node " + MY_ID, "Starting...");
-  delay(800);
+  Wire.setClock(100000);
+  Wire.setTimeOut(50);
 
-  // MPU6050
-  if (mpu.begin()) {
-    mpu.setAccelerometerRange(MPU6050_RANGE_8_G);    // 2 g range would clip a 2.8 g impact
-    mpu.setGyroRange(MPU6050_RANGE_500_DEG);
-    mpu.setFilterBandwidth(MPU6050_BAND_44_HZ);
-    mpuReady = true;
-    Serial.println("[MPU] OK");
-  } else {
-    mpuReady = false;
-    Serial.println("[MPU] NOT FOUND - fall detection disabled");
-    showTemp("MPU6050 missing", "No fall detect", 3000);
-    delay(1500);
-  }
+  lcdInit();
+  lcdPrintRow(0, "LoRa SOS " + gBtName);
+  lcdPrintRow(1, "Starting...");
 
-  // GPS
-  gpsSerial.begin(9600, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
-  Serial.println("[GPS] UART2 started (RX=16, TX=17)");
+  GPSSerial.setRxBufferSize(1024);
+  GPSSerial.begin(9600, SERIAL_8N1, GPS_RX_PIN, GPS_TX_PIN);
 
-  // LoRa
-  SPI.begin(LORA_SCK, LORA_MISO, LORA_MOSI, LORA_CS);
-  LoRa.setPins(LORA_CS, LORA_RST, LORA_DIO0);
-  if (!LoRa.begin(LORA_FREQ)) {
-    Serial.println("[LoRa] INIT FAILED - check wiring and 3.3V power");
-    lcdWrite("LoRa FAILED", "Check wiring");
-    while (true) delay(1000);
-  }
-  LoRa.setSyncWord(LORA_SYNC);
-  LoRa.setSpreadingFactor(LORA_SF);
-  LoRa.setSignalBandwidth(LORA_BW);
-  LoRa.setCodingRate4(LORA_CR);
-  LoRa.setTxPower(LORA_TX_POWER);
-  LoRa.enableCrc();
-  LoRa.receive();
-  Serial.println("[LoRa] OK");
+  loraReady = loraInit();
+  lastLoraRetryMs = millis();
 
-  // Bluetooth
-  String btName = "NODE " + MY_ID;
-  if (SerialBT.begin(btName)) {
-    Serial.println("[BT] started, device name: " + btName);
-  } else {
-    Serial.println("[BT] FAILED to start");
-  }
+  mpuReady = mpuInit();
 
-  Serial.println("Type a message + Enter to send. Commands: /sos  /fall  /read");
-  showTemp("Node " + MY_ID + " ready", "BT: " + btName, 2500);
-  beepFor(150);
+  SerialBT.register_callback(btCallback);
+  if (SerialBT.begin(gBtName)) Serial.printf("[BT] advertising as \"%s\" (Classic SPP)\n", gBtName.c_str());
+  else                         Serial.println("[BT] init FAILED");
+
+  lastI2cRecoveryMs = millis();
+  lastStatusMs = millis();
+
+  beep(150);
+  printHelp();
+  Serial.println("[SYS] ready");
 }
 
-// ====================== LOOP ======================
 void loop() {
-  pollGps();
-  pollLoRa();
-  btReadLines();
-  handleButton();
-  handleFallDetection();
-  handleSerial();
-  runPendingCommand();
-  handleBluetoothConnection();
-  updateIndicators();
-  lcdMaintenance();
-  updateDisplay();
-
-  if (millis() - lastGpsDebug > 10000UL) {
-    lastGpsDebug = millis();
-    Serial.println("[GPS] chars=" + String(gps.charsProcessed()) +
-                   " fixSentences=" + String(gps.sentencesWithFix()) +
-                   " sats=" + String(gps.satellites.isValid() ? gps.satellites.value() : 0) +
-                   " fix=" + String(gpsHasFix() ? "YES" : "NO") +
-                   " phoneGps=" + String(phoneGpsFresh() ? "YES" : "NO"));
-  }
+  pump();
+  buttonUpdate();
+  fallUpdate();
+  statusUpdate();
+  housekeeping();
+  lcdUpdate();
+  delay(1);
 }

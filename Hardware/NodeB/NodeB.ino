@@ -129,6 +129,7 @@ unsigned long lastSentSosId = 0;
 
 // incoming SOS alert (receiver side)
 bool   sosAlertActive = false;
+bool   sosBuzzerMuted = false;
 unsigned long sosId = 0;
 String sosFrom = "";
 String sosReason = "";
@@ -145,6 +146,7 @@ unsigned long phoneGpsTime = 0;
 // Bluetooth
 String btBuf = "";
 String pendingCmd = "";            // one command waiting to run from loop()
+bool   pendingCmdFromBT = false;
 bool btWasConnected = false;
 unsigned long lastStatus = 0;
 unsigned long lastBtByteTime = 0;
@@ -312,8 +314,19 @@ void handleBtLine(String line) {
     handlePhoneGps(line);
     return;
   }
-  if (pendingCmd.length() == 0) pendingCmd = line;
-  else btSend("ERR,BUSY");
+  if (up == "READ") {                   // silence local SOS buzzer immediately on phone ack
+    sosBuzzerMuted = true;
+    if (!fallActive) {
+      digitalWrite(BUZZER_PIN, LOW);
+      digitalWrite(LED_PIN, LOW);
+    }
+  }
+  if (pendingCmd.length() == 0) {
+    pendingCmd = line;
+    pendingCmdFromBT = true;
+  } else {
+    btSend("ERR,BUSY");
+  }
 }
 
 // Reads Bluetooth text. GPS lines are handled at once; every other command is
@@ -410,7 +423,7 @@ void updateIndicators() {
     unsigned long remaining = (elapsed >= FALL_COUNTDOWN_MS) ? 0 : (FALL_COUNTDOWN_MS - elapsed);
     unsigned long period = (remaining < 20000UL) ? 300 : 1000;
     on = (now % period) < 150;
-  } else if (sosAlertActive) {
+  } else if (sosAlertActive && !sosBuzzerMuted) {
     on = (now % 1000) < 500;
   } else if (now < beepUntil) {
     on = true;
@@ -490,6 +503,7 @@ void handleIncomingSos(const Packet &p) {
   sosId = p.id;
   sosFrom = p.from;
   sosAlertActive = true;
+  sosBuzzerMuted = false;
   tempUntil = 0;
 
   Serial.println("!!! SOS from " + sosFrom + " reason=" + sosReason);
@@ -646,9 +660,11 @@ void sendSos(const String &reason) {
   }
 }
 
-void confirmSosRead() {
+void confirmSosRead(bool fromPhone = false) {
+  sosBuzzerMuted = true;
+  updateIndicators();
   if (!sosAlertActive) {
-    showTemp("No SOS to read", "", 2000);
+    if (!fromPhone) showTemp("No SOS to read", "", 2000);
     return;
   }
   String packet = "R|" + MY_ID + "|" + sosFrom + "|" + String(sosId);
@@ -656,10 +672,16 @@ void confirmSosRead() {
 
   if (sendReliable(packet, sosId)) {
     sosAlertActive = false;
+    sosBuzzerMuted = false;
     showTemp("READ sent", "SOS acknowledged", 4000);
     notifyPhone("READ_SENT,OK");
+  } else if (fromPhone) {
+    sosAlertActive = false;
+    sosBuzzerMuted = false;
+    showTemp("Alert silenced", "Phone acknowledged", 4000);
+    notifyPhone("READ_SENT,FAIL");
   } else {
-    showTemp("READ not sent", "3 presses=retry", 4000);   // alert stays active
+    showTemp("READ not sent", "3 presses=retry", 4000);   // buzzer stays muted; 3x can retry R|
     notifyPhone("READ_SENT,FAIL");
   }
 }
@@ -803,7 +825,7 @@ void updateDisplay() {
 }
 
 // ====================== COMMANDS (Serial Monitor + Bluetooth) ======================
-void processCommand(String line) {
+void processCommand(String line, bool fromPhone = false) {
   line.trim();
   if (line.length() == 0) return;
 
@@ -818,7 +840,7 @@ void processCommand(String line) {
       startFallCountdown();
     }
   } else if (up == "/READ" || up == "READ") {
-    confirmSosRead();
+    confirmSosRead(fromPhone);
   } else if (up == "PING") {
     notifyPhone("PONG");
   } else if (up.startsWith("GPS,")) {
@@ -848,8 +870,10 @@ void handleSerial() {
 void runPendingCommand() {
   if (pendingCmd.length() == 0) return;
   String line = pendingCmd;
+  bool fromBT = pendingCmdFromBT;
   pendingCmd = "";
-  processCommand(line);
+  pendingCmdFromBT = false;
+  processCommand(line, fromBT);
 }
 
 // ====================== SETUP ======================
